@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -73,6 +74,102 @@ search ts.net ts-dns.test
 
 		if err := eventbustest.Expect(tw, eventbustest.Type[TrampleDNS]()); err != nil {
 			t.Errorf("did not see trample event: %s", err)
+		}
+	})
+}
+
+// raceFS wraps a wholeFileFS and intercepts the very first ReadFile call for
+// a named file, returning empty content to simulate the transient window
+// during a DHCP renewal where dhclient has deleted /etc/resolv.conf but
+// not yet written the new content.
+type raceFS struct {
+	wholeFileFS
+	name string
+	once sync.Once
+}
+
+func (f *raceFS) ReadFile(name string) ([]byte, error) {
+	if name == f.name {
+		var first bool
+		f.once.Do(func() { first = true })
+		if first {
+			return nil, nil // empty — simulates the deleted-not-yet-rewritten state
+		}
+	}
+	return f.wholeFileFS.ReadFile(name)
+}
+
+// TestDNSTrampleEmptyFileRace verifies that checkForFileTrample does not act
+// on a transiently empty /etc/resolv.conf that occurs when dhclient deletes
+// the file before rewriting it during a DHCP lease renewal.  Without the fix,
+// the trample handler fires while the file is still empty, GetBaseConfig reads
+// empty nameservers, and DNS permanently breaks.  With the fix, the handler
+// waits for the file to be rewritten and then acts on its valid content.
+func TestDNSTrampleEmptyFileRace(t *testing.T) {
+	// Use a no-op file watcher so runFileWatcher does not start a real inotify
+	// watch on /etc/ — we will trigger checkForFileTrample directly.
+	restore := HookWatchFile.SetForTest(func(ctx context.Context, dir, filename string, cb func()) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	defer restore()
+
+	synctest.Test(t, func(t *testing.T) {
+		tmp := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(tmp, "etc"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		baseFS := directFS{prefix: tmp}
+		// raceFS returns empty on the first read of resolvConf, simulating the
+		// instant between dhclient deleting and rewriting the file.
+		rfs := &raceFS{wholeFileFS: baseFS, name: resolvConf}
+
+		bus := eventbustest.NewBus(t)
+		eventbustest.LogAllEvents(t, bus)
+		m := newDirectManagerOnFS(t.Logf, nil, bus, rfs)
+		defer m.Close()
+
+		// Establish Tailscale DNS config; this sets wantResolvConf.
+		if err := m.SetDNS(OSConfig{
+			Nameservers:   []netip.Addr{netip.MustParseAddr("8.8.8.8")},
+			SearchDomains: []dnsname.FQDN{"ts.net."},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate dhclient rewriting resolv.conf with OS-provided nameservers.
+		// The raceFS ensures checkForFileTrample sees empty content on its first
+		// read; subsequent reads (retries) return this real dhclient content.
+		const dhclientContent = "nameserver 192.168.1.1\n"
+		if err := baseFS.WriteFile(resolvConf, []byte(dhclientContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		tw := eventbustest.NewWatcher(t, bus)
+
+		// Trigger the trample check directly (normally fired by inotify).
+		// The first read returns empty; the fix retries after 50 ms and reads
+		// the valid dhclient content.
+		go m.checkForFileTrample()
+
+		// Allow fake time to advance through the retry delay so
+		// checkForFileTrample can complete with the valid content.
+		synctest.Wait()
+
+		// A trample event must be published because dhclient's content differs
+		// from what Tailscale wrote.
+		if err := eventbustest.Expect(tw, eventbustest.Type[TrampleDNS]()); err != nil {
+			t.Errorf("expected trample event after dhclient rewrite: %s", err)
+		}
+
+		// GetBaseConfig must return the dhclient nameservers, not an empty list.
+		// An empty list here would mean DNS recovery is permanently broken.
+		baseCfg, err := m.GetBaseConfig()
+		if err != nil {
+			t.Fatalf("GetBaseConfig: %v", err)
+		}
+		if len(baseCfg.Nameservers) == 0 {
+			t.Error("GetBaseConfig returned no nameservers; DNS would be permanently broken by the empty resolv.conf race")
 		}
 	})
 }

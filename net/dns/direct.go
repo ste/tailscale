@@ -472,6 +472,35 @@ func (m *directManager) checkForFileTrample() {
 		m.logf("trample: read error: %v", err)
 		return
 	}
+
+	// If the file appears empty, it may be in the middle of a rewrite by
+	// another process (e.g. dhclient deletes /etc/resolv.conf then recreates
+	// it during a DHCP lease renewal). An empty resolv.conf is never a valid
+	// end state, so retry a few times before acting on the empty content.
+	const (
+		emptyRetries   = 3
+		emptyRetryWait = 50 * time.Millisecond
+	)
+	for i := 0; i < emptyRetries && len(bytes.TrimSpace(cur)) == 0; i++ {
+		m.logf("trample: resolv.conf is empty (transient?), retry %d/%d in %v", i+1, emptyRetries, emptyRetryWait)
+		t := time.NewTimer(emptyRetryWait)
+		select {
+		case <-m.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		cur, err = m.fs.ReadFile(resolvConf)
+		if err != nil {
+			m.logf("trample: read error on retry: %v", err)
+			return
+		}
+	}
+	if len(bytes.TrimSpace(cur)) == 0 {
+		m.logf("trample: resolv.conf is still empty after %d retries, ignoring", emptyRetries)
+		return
+	}
+
 	if bytes.Equal(cur, want) {
 		m.health.SetHealthy(resolvTrampleWarnable)
 		if lastWarn != nil {
